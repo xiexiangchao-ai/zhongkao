@@ -2,6 +2,7 @@
 import re
 from copy import deepcopy
 from io import BytesIO
+from zipfile import ZipFile
 
 from docx import Document
 from docx.oxml import OxmlElement
@@ -11,7 +12,55 @@ from latex2mathml.converter import convert
 from lxml import etree as ET
 import mathml2omml
 
-from papers import M, REL, W, asset, raster
+from papers import M, REL, W, asset, raster, source
+
+
+def drawing_group(data, token, paragraph=None):
+    """保留原卷中由线条、文本框和图片拼成的组合图。g1 表示首个组合图。"""
+    if not re.fullmatch(r"g[1-9]\d*", token):
+        raise ValueError("组合图编号无效 " + token)
+
+    with ZipFile(source(data["试题"])) as package:
+        root = ET.fromstring(package.read("word/document.xml"))
+
+    groups = root.findall(".//{http://schemas.microsoft.com/office/word/2010/wordprocessingGroup}wgp")
+    group = groups[int(token[1:]) - 1]
+    graphic = group.getparent().getparent()
+    container = graphic.getparent()
+    extent = container.find(qn("wp:extent"))
+
+    if graphic.tag != qn("a:graphic") or extent is None:
+        raise ValueError("不支持的组合图结构 " + token)
+
+    inline = OxmlElement("wp:inline")
+    inline.append(deepcopy(extent))
+    props = OxmlElement("wp:docPr")
+    props.set("id", str(paragraph.part.next_id if paragraph is not None else 1))
+    props.set("name", token)
+    inline.append(props)
+    inline.append(deepcopy(graphic))
+    images = []
+
+    for node in inline.iter():
+        for attr, value in list(node.attrib.items()):
+            if not attr.startswith(REL):
+                continue
+
+            if attr != REL + "embed" or not re.fullmatch(r"rId\d+", value):
+                raise ValueError("组合图有未支持的引用 " + value)
+
+            blob = asset(data, "q" + value[3:])
+            images.append(blob)
+
+            if paragraph is not None:
+                rid, _ = paragraph.part.get_or_add_image(BytesIO(blob))
+                node.set(attr, rid)
+
+    if paragraph is None:
+        return ET.tostring(inline) + b"".join(images)
+
+    paragraph.add_run()._r.add_drawing(inline)
+    paragraph.alignment = 1
 
 
 def formula(tex):
@@ -19,6 +68,8 @@ def formula(tex):
         raise ValueError("公式不完整 " + tex)
 
     xml = mathml2omml.convert(convert(tex))
+    # mathml2omml 0.0.2 将向量箭头的属性结束标签误写为 groupChr。
+    xml = re.sub(r"(<m:groupChrPr>[^<]*(?:<m:\w+ [^>]+/>)+)</m:groupChr>", r"\1</m:groupChrPr>", xml)
     node = ET.fromstring(xml.replace("<m:oMath>", f'<m:oMath xmlns:m="{M[1:-1]}">').encode())
 
     if "\\" in "".join(node.itertext()):
@@ -62,6 +113,8 @@ def paragraph(p, text, data=None, replacements=None):
 
             if data and token in data["原生公式"]:
                 p._p.append(ET.fromstring(data["原生公式"][token].encode()))
+            elif data and replacements.get(token) == "组合图":
+                drawing_group(data, token, p)
             elif data and replacements.get(token) == "图":
                 picture(p, asset(data, token))
             elif token in replacements:

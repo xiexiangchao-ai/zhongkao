@@ -7,6 +7,8 @@ from unittest.mock import patch
 sys.path.append(str(Path(__file__).resolve().parents[1] / "题库" / "依赖"))
 
 from docx import Document
+from docx.oxml import parse_xml
+from docx.oxml.ns import qn
 from PIL import Image
 
 import bank
@@ -26,8 +28,40 @@ class BankTests(unittest.TestCase):
         self.assertIsNotNone(xml.find(".//" + papers.M + "f"))
         self.assertIsNotNone(xml.find(".//" + papers.M + "rad"))
 
+        vector = word.formula(r"\overrightarrow{AB}=\vec a")
+        self.assertEqual(len(vector.findall(".//" + papers.M + "groupChrPr")), 2)
+
         with self.assertRaises(ValueError):
             word.question(["[[q1]]"], {"原生公式": {}}, {})
+
+    def test_group_keeps_image_and_pointer(self):
+        with bank.staging() as root:
+            image = root / "meter.png"
+            Image.new("RGB", (120, 60), "white").save(image)
+            document = Document()
+            drawing = document.add_picture(str(image))._inline
+            graphic = drawing.find(".//" + qn("a:graphicData"))
+            namespace = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
+            group = parse_xml(f'<wpg:wgp xmlns:wpg="{namespace}"><wpg:cNvGrpSpPr/></wpg:wgp>')
+            graphic.set("uri", namespace)
+            group.append(graphic[0])
+            graphic.append(group)
+            rid = group.find(".//" + qn("a:blip")).get(papers.REL + "embed")
+            filename = root / "source.docx"
+            document.save(filename)
+            data = {"试题": str(filename), "原生公式": {}, "图片": {"q" + rid[3:]: "word/media/image1.png"}}
+
+            with patch.object(word, "source", return_value=filename), patch.object(papers, "source", return_value=filename):
+                doc = word.question(["读数", "[[g1]]"], data, {"g1": "组合图"})
+
+            doc.save(root / "question.docx")
+            result = word.document()
+            word.merge(result, root / "question.docx", 1, 1, 0)
+            copied = result.element.find(".//{" + namespace + "}wgp")
+            self.assertIsNotNone(copied)
+            self.assertIsNotNone(copied.find("{" + namespace + "}cNvGrpSpPr"))
+            ref = copied.find(".//" + qn("a:blip")).get(papers.REL + "embed")
+            self.assertEqual(result.part.related_parts[ref].blob, image.read_bytes())
 
     def test_combination(self):
         with bank.staging() as root:

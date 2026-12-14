@@ -189,6 +189,9 @@ def prepare(record, data, folder, rows, similar=None):
         if token in data["原生公式"]:
             return data["原生公式"][token]
 
+        if replacements.get(token) == "组合图":
+            return digest(word.drawing_group(data, token))
+
         if replacements.get(token) == "图":
             return digest(asset(data, token))
 
