@@ -1,0 +1,9 @@
+/数学/
+/物理/
+/化学/
+/题库/
+**/__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+node_modules/
