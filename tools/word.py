@@ -157,15 +157,93 @@ def question(lines, data, replacements):
     return doc
 
 
-def merge(doc, file, number, next_id, blanks):
+def figure_limits(subject, text):
+    """返回普通图和横向长图各自的宽、高上限，单位为厘米。"""
+    if re.search(r"统计图|条形图|折线图|直方图|读数|刻度|流程图|实验装置|电路图|方格纸|网格|作图", text):
+        return (14.5, 6.2), (14.5, 6.2)
+
+    if subject in ("物理", "化学"):
+        return (9, 5.2), (13, 5.2)
+
+    return (7, 4.5), (11.5, 4.2)
+
+
+def content_width(doc):
+    section = doc.sections[-1]
+    return section.page_width - section.left_margin - section.right_margin
+
+
+def fit_figures(element, limits, page_width):
+    """只调整组卷副本的显示尺寸，保留原图像素和组合图内部坐标。"""
+    for p in element.iter(qn("w:p")):
+        figures = []
+        available = page_width
+        cell = next(p.iterancestors(qn("w:tc")), None)
+
+        if cell is not None:
+            width = cell.find(qn("w:tcPr") + "/" + qn("w:tcW"))
+
+            if width is not None and width.get(qn("w:type")) == "dxa":
+                inner = int(width.get(qn("w:w"))) * 635 - Cm(0.5)
+
+                if inner > 0:
+                    available = min(available, inner)
+
+        for drawing in p.iter(qn("wp:inline")):
+            extent = drawing.find(qn("wp:extent"))
+            graphic = drawing.find(qn("a:graphic") + "/" + qn("a:graphicData"))
+
+            if extent is None or graphic is None:
+                continue
+
+            # 只改最外层变换，避免把组合图里的指针、文字和刻度分别缩放。
+            transform = graphic.find("*/" + qn("pic:spPr") + "/" + qn("a:xfrm"))
+
+            if transform is None:
+                transform = graphic.find("*/{http://schemas.microsoft.com/office/word/2010/wordprocessingGroup}grpSpPr/" + qn("a:xfrm"))
+
+            if transform is None:
+                continue
+
+            outer = transform.find(qn("a:ext"))
+            w, h = int(extent.get("cx")), int(extent.get("cy"))
+
+            if outer is None or min(w, h) <= 0:
+                continue
+
+            max_width, max_height = limits[1] if w >= 1.9 * h else limits[0]
+            scale = min(1, Cm(max_width) / w, Cm(max_height) / h)
+            figures.append((extent, outer, w, h, scale))
+
+        if not figures:
+            continue
+
+        # 同段有多张并排图时，按总宽度再统一收窄，留出间隔。
+        total = sum(w * scale for _, _, w, _, scale in figures)
+        usable = max(available * 0.7, available - Cm(0.4) * (len(figures) - 1))
+        factor = min(1, usable / total)
+
+        for extent, outer, w, h, scale in figures:
+            if scale * factor >= 1:
+                continue
+
+            for node in (extent, outer):
+                node.set("cx", str(round(w * scale * factor)))
+                node.set("cy", str(round(h * scale * factor)))
+
+
+def merge(doc, file, number, next_id, blanks, subject=""):
     src = Document(file)
     first = True
+    page_width = content_width(doc)
+    limits = figure_limits(subject, "".join(src.element.body.xpath(".//w:t/text()")))
 
     for child in src.element.body:
         if child.tag == W + "sectPr":
             continue
 
         el = deepcopy(child)
+        fit_figures(el, limits, page_width)
 
         if first:
             if el.tag != W + "p":
@@ -236,7 +314,7 @@ def exam(rows, bank, title):
     next_id = 1
 
     for i, row in enumerate(rows, 1):
-        next_id = merge(doc, bank / row["题目文件"], i, next_id, row["建议答题空行数"])
+        next_id = merge(doc, bank / row["题目文件"], i, next_id, row["建议答题空行数"], row.get("科目", ""))
         space(doc, row["建议答题空行数"])
 
     heading(doc, "参考答案", True)
@@ -258,6 +336,10 @@ def exam(rows, bank, title):
             paragraph(doc.add_paragraph(), text)
 
         for name in str(row["答案资源路径"] or "").splitlines():
-            picture(doc.add_paragraph(), (bank / name).read_bytes())
+            p = doc.add_paragraph()
+            p.alignment = 1
+            picture(p, (bank / name).read_bytes())
+            context = row.get("题目摘要", "") + "".join(answers)
+            fit_figures(p._p, figure_limits(row.get("科目", ""), context), content_width(doc))
 
     return doc

@@ -9,6 +9,7 @@ sys.path.append(str(Path(__file__).resolve().parents[1] / "题库" / "依赖"))
 from docx import Document
 from docx.oxml import parse_xml
 from docx.oxml.ns import qn
+from docx.shared import Cm
 from PIL import Image
 
 import bank
@@ -90,6 +91,56 @@ class BankTests(unittest.TestCase):
                 self.assertEqual(ps[i].text, "")
                 self.assertEqual(ps[i].paragraph_format.line_spacing, 1.5)
                 self.assertEqual(ps[i].paragraph_format.space_after, 0)
+
+    def test_exam_figure_sizes(self):
+        with bank.staging() as root:
+            image = root / "diagram.png"
+            Image.new("RGB", (160, 100), "white").save(image)
+            source = Document()
+            source.add_paragraph("如图")
+
+            for width in (12, 2):
+                source.add_picture(str(image), width=Cm(width))
+
+            source.add_picture(str(image), width=Cm(15), height=Cm(6))
+            file = root / "question.docx"
+            source.save(file)
+            original = file.read_bytes()
+            doc = word.document()
+            word.merge(doc, file, 1, 1, 0, "数学")
+            self.assertEqual(file.read_bytes(), original)
+            self.assertEqual(len(doc.inline_shapes), 3)
+
+            for shape, expected in zip(doc.inline_shapes, [(7, 4.375), (2, 1.25), (10.5, 4.2)]):
+                self.assertAlmostEqual(shape.width.cm, expected[0], places=4)
+                self.assertAlmostEqual(shape.height.cm, expected[1], places=4)
+                outer = shape._inline.find(".//" + qn("a:ext"))
+                self.assertEqual(int(outer.get("cx")), shape.width)
+                self.assertEqual(int(outer.get("cy")), shape.height)
+
+    def test_figure_context_and_layout(self):
+        with bank.staging() as root:
+            image = root / "diagram.png"
+            Image.new("RGB", (200, 100), "white").save(image)
+            doc = word.document()
+            limits = word.figure_limits("物理", "根据刻度读数")
+            doc.add_picture(str(image), width=Cm(14))
+            pair = doc.add_paragraph()
+
+            for _ in range(2):
+                pair.add_run().add_picture(str(image), width=Cm(12))
+
+            table = doc.add_table(rows=1, cols=2)
+            cell = table.cell(0, 0)
+            cell.width = Cm(5)
+            cell.paragraphs[0].add_run().add_picture(str(image), width=Cm(10))
+            word.fit_figures(doc.element.body, limits, word.content_width(doc))
+            single, left, right, inside = doc.inline_shapes
+            self.assertAlmostEqual(single.height.cm, 6.2)
+            self.assertLess(left.width + right.width, word.content_width(doc))
+            self.assertEqual(left.width, right.width)
+            self.assertLess(inside.width, cell.width)
+            self.assertLessEqual(abs(inside.width - 2 * inside.height), 1)
 
     def test_threshold_and_repeat(self):
         with bank.staging() as root:
